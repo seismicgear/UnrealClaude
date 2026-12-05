@@ -1,5 +1,13 @@
 # Claude instructions
 
+<!-- BEGIN KI-MODEL-INSTRUCTION-ROUTING -->
+## Instruction routing by model
+
+`CLAUDE.md` is for Claude models. Other agents follow the applicable `AGENTS.md` files, including ancestor and directory-scoped instructions. They use `CLAUDE.md` only when no applicable `AGENTS.md` exists; an applicable ancestor `AGENTS.md` also prevents fallback to a nested `CLAUDE.md`. A cross-reference does not make Claude-only rules apply to other models.
+
+Claude models follow `CLAUDE.md` and the applicable shared requirements in `AGENTS.md`. Rules explicitly addressed to Claude remain Claude-only. This routing preserves shared architecture, security, cryptography, ownership, deployment controls, owner Stop and the owner's current instructions.
+<!-- END KI-MODEL-INSTRUCTION-ROUTING -->
+
 <!-- BEGIN KI-CLAUDE-OWNER-CONTROL -->
 ## For Claude models
 

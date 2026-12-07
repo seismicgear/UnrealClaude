@@ -8,7 +8,7 @@
 
 FMCPTaskQueue::FMCPTaskQueue(FMCPToolRegistry* InToolRegistry)
 	: ToolRegistry(InToolRegistry)
-	, RunningTaskCount(0)
+	, Lifetime(MakeShared<FMCPTaskQueueLifetime, ESPMode::ThreadSafe>())
 	, WorkerThread(nullptr)
 	, bShouldStop(false)
 	, WakeUpEvent(nullptr)
@@ -39,6 +39,9 @@ void FMCPTaskQueue::Start()
 	}
 
 	bShouldStop = false;
+	// A restarted queue must never reactivate callbacks retained from an older run.
+	Lifetime = MakeShared<FMCPTaskQueueLifetime, ESPMode::ThreadSafe>();
+	Lifetime->Stopped.Store(false);
 
 	WorkerThread = FRunnableThread::Create(
 		this,
@@ -53,6 +56,7 @@ void FMCPTaskQueue::Start()
 	}
 	else
 	{
+		Lifetime->Stopped.Store(true);
 		UE_LOG(LogUnrealClaude, Error, TEXT("Failed to create MCP Task Queue thread"));
 	}
 }
@@ -61,6 +65,7 @@ void FMCPTaskQueue::Stop()
 {
 	// Called by FRunnableThread when Kill() is invoked
 	bShouldStop = true;
+	Lifetime->Stopped.Store(true);
 
 	if (WakeUpEvent)
 	{
@@ -70,9 +75,27 @@ void FMCPTaskQueue::Stop()
 
 void FMCPTaskQueue::Shutdown()
 {
+	Lifetime->Stopped.Store(true);
+	{
+		FScopeLock Lock(&TasksLock);
+		for (const auto& Pair : Tasks)
+		{
+			Pair.Value->bCancellationRequested = true;
+			if (Pair.Value->Invocation.IsValid()) Pair.Value->Invocation->Cancel();
+			if (Pair.Value->Status.Load() == EMCPTaskStatus::Pending)
+			{
+				Pair.Value->Result = FMCPToolResult::Error(TEXT("Task cancelled by editor Stop"));
+				Pair.Value->CompletedTime = FDateTime::UtcNow();
+				Pair.Value->Status.Store(EMCPTaskStatus::Cancelled);
+			}
+		}
+	}
 	FRunnableThread* ThreadToKill = WorkerThread;
 	if (!ThreadToKill)
 	{
+		FScopeLock Lock(&Lifetime->DispatchLock);
+		for (const auto& Dispatch : Lifetime->Dispatches) FTSTicker::GetCoreTicker().RemoveTicker(Dispatch.Handle);
+		Lifetime->Dispatches.Empty();
 		return;
 	}
 
@@ -93,12 +116,18 @@ void FMCPTaskQueue::Shutdown()
 	ThreadToKill->Kill(true);
 
 	delete ThreadToKill;
+	{
+		FScopeLock Lock(&Lifetime->DispatchLock);
+		for (const auto& Dispatch : Lifetime->Dispatches) FTSTicker::GetCoreTicker().RemoveTicker(Dispatch.Handle);
+		Lifetime->Dispatches.Empty();
+	}
 
 	UE_LOG(LogUnrealClaude, Log, TEXT("MCP Task Queue stopped"));
 }
 
 FGuid FMCPTaskQueue::SubmitTask(const FString& ToolName, TSharedPtr<FJsonObject> Parameters, uint32 TimeoutMs)
 {
+	if (Lifetime->Stopped.Load() || !FMCPInvocationScope::Allows(ToolName)) return FGuid();
 	if (ToolRegistry && !ToolRegistry->HasTool(ToolName))
 	{
 		UE_LOG(LogUnrealClaude, Warning, TEXT("Cannot submit task: Tool '%s' not found"), *ToolName);
@@ -109,6 +138,8 @@ FGuid FMCPTaskQueue::SubmitTask(const FString& ToolName, TSharedPtr<FJsonObject>
 	Task->ToolName = ToolName;
 	Task->Parameters = Parameters;
 	Task->TimeoutMs = TimeoutMs > 0 ? TimeoutMs : Config.DefaultTimeoutMs;
+	Task->Invocation = FMCPInvocationScope::ForTool(ToolName, Task->TimeoutMs, nullptr, true);
+	if (!Task->Invocation.IsValid()) return FGuid();
 
 	{
 		FScopeLock Lock(&TasksLock);
@@ -146,6 +177,8 @@ TSharedPtr<FMCPAsyncTask> FMCPTaskQueue::GetTask(const FGuid& TaskId) const
 {
 	FScopeLock Lock(&TasksLock);
 	const TSharedPtr<FMCPAsyncTask>* Found = Tasks.Find(TaskId);
+	const auto Caller = FMCPInvocationScope::Current();
+	if (Caller.IsValid() && Found && !Caller->CanAccess((*Found)->Invocation)) return nullptr;
 	return Found ? *Found : nullptr;
 }
 
@@ -170,6 +203,7 @@ bool FMCPTaskQueue::CancelTask(const FGuid& TaskId)
 	}
 
 	EMCPTaskStatus CurrentStatus = Task->Status.Load();
+	if (Task->Invocation.IsValid()) Task->Invocation->Cancel();
 	if (CurrentStatus == EMCPTaskStatus::Pending)
 	{
 		Task->Status.Store(EMCPTaskStatus::Cancelled);
@@ -196,6 +230,8 @@ TArray<TSharedPtr<FMCPAsyncTask>> FMCPTaskQueue::GetAllTasks(bool bIncludeComple
 	FScopeLock Lock(&TasksLock);
 	for (const auto& Pair : Tasks)
 	{
+		const auto Caller = FMCPInvocationScope::Current();
+		if (Caller.IsValid() && !Caller->CanAccess(Pair.Value->Invocation)) continue;
 		if (bIncludeCompleted || !Pair.Value->IsComplete())
 		{
 			Result.Add(Pair.Value);
@@ -219,6 +255,8 @@ void FMCPTaskQueue::GetStats(int32& OutPending, int32& OutRunning, int32& OutCom
 	FScopeLock Lock(&TasksLock);
 	for (const auto& Pair : Tasks)
 	{
+		const auto Caller = FMCPInvocationScope::Current();
+		if (Caller.IsValid() && !Caller->CanAccess(Pair.Value->Invocation)) continue;
 		switch (Pair.Value->Status.Load())
 		{
 		case EMCPTaskStatus::Pending:
@@ -248,7 +286,7 @@ uint32 FMCPTaskQueue::Run()
 
 		{
 			FScopeLock Lock(&TasksLock);
-			if (RunningTaskCount.Load() < Config.MaxConcurrentTasks)
+			if (Lifetime->RunningTaskCount.Load() < Config.MaxConcurrentTasks)
 			{
 				while (PendingQueue.Dequeue(TaskId))
 				{
@@ -267,21 +305,16 @@ uint32 FMCPTaskQueue::Run()
 			TSharedPtr<FMCPAsyncTask> Task = GetTask(TaskId);
 			if (Task.IsValid())
 			{
-				RunningTaskCount++;
-
-				AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [this, Task]()
-				{
-					ExecuteTask(Task);
-					RunningTaskCount--;
-				});
+				Lifetime->RunningTaskCount++;
+				ExecuteTask(Task);
 			}
 		}
 
 		FDateTime Now = FDateTime::UtcNow();
+		CheckTimeouts();
 		if ((Now - LastCleanupTime).GetTotalSeconds() >= Config.CleanupIntervalSeconds)
 		{
 			CleanupOldTasks();
-			CheckTimeouts();
 			LastCleanupTime = Now;
 		}
 
@@ -300,103 +333,62 @@ void FMCPTaskQueue::Exit()
 		if (!Pair.Value->IsComplete())
 		{
 			Pair.Value->bCancellationRequested = true;
+			if (Pair.Value->Invocation.IsValid()) Pair.Value->Invocation->Cancel();
 		}
 	}
 }
 
 void FMCPTaskQueue::ExecuteTask(TSharedPtr<FMCPAsyncTask> Task)
 {
-	if (!Task.IsValid() || !ToolRegistry)
+	const auto State = Lifetime;
+	const auto Tool = ToolRegistry ? ToolRegistry->FindSharedTool(Task->ToolName) : nullptr;
+	const auto Finished = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
+	// The closure owns its tool, task and cancellation state. It never retains a
+	// raw registry or queue pointer that could outlive editor shutdown.
+	const auto Handle = FTSTicker::GetCoreTicker().AddTicker(TEXT("MCPTask_Execute"), 0.0f,
+		[Task, Tool, State, Finished](float) -> bool
 	{
-		return;
-	}
-
-	Task->Status.Store(EMCPTaskStatus::Running);
-	Task->StartedTime = FDateTime::UtcNow();
-
-	UE_LOG(LogUnrealClaude, Log, TEXT("Task started: %s (tool: %s)"), *Task->TaskId.ToString(), *Task->ToolName);
-
-	if (Task->bCancellationRequested)
-	{
-		Task->Status.Store(EMCPTaskStatus::Cancelled);
-		Task->CompletedTime = FDateTime::UtcNow();
-		Task->Result = FMCPToolResult::Error(TEXT("Task cancelled"));
-		return;
-	}
-
-	TSharedRef<FJsonObject> Params = Task->Parameters.IsValid()
-		? Task->Parameters.ToSharedRef()
-		: MakeShared<FJsonObject>();
-
-	FMCPToolResult Result;
-
-	// For long-running tools (execute_script), dispatch to game thread directly
-	// with the task's own timeout instead of the registry's 30-second default.
-	// This allows permission dialogs + Live Coding compilation to take their time.
-	IMCPTool* Tool = ToolRegistry->FindTool(Task->ToolName);
-	if (!Tool)
-	{
-		Result = FMCPToolResult::Error(FString::Printf(TEXT("Tool '%s' not found"), *Task->ToolName));
-	}
-	else if (Task->TimeoutMs > 30000)
-	{
-		// Long-running task: bypass registry's 30s game thread timeout
-		TSharedPtr<FMCPToolResult> SharedResult = MakeShared<FMCPToolResult>();
-		TSharedPtr<FEvent, ESPMode::ThreadSafe> CompletionEvent = MakeShareable(
-			FPlatformProcess::GetSynchEventFromPool(),
-			[](FEvent* Event) { FPlatformProcess::ReturnSynchEventToPool(Event); });
-		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> bCompleted = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
-
-		// Use FTSTicker to dispatch to game thread at a safe point between subsystem ticks.
-		// AsyncTask(GameThread) can fire during streaming manager iteration, causing
-		// re-entrancy into LevelRenderAssetManagersLock (assertion crash).
-		FTSTicker::GetCoreTicker().AddTicker(TEXT("MCPTask_Execute"), 0.0f,
-			[SharedResult, Tool, Params, CompletionEvent, bCompleted](float) -> bool
+		if (State->Stopped.Load() || Task->bCancellationRequested || !Tool.IsValid() ||
+			!Task->Invocation.IsValid() || !Task->Invocation->CanContinue())
 		{
-			*SharedResult = Tool->Execute(Params);
-			*bCompleted = true;
-			CompletionEvent->Trigger();
-			return false; // One-shot, don't reschedule
-		});
-
-		const bool bSignaled = CompletionEvent->Wait(Task->TimeoutMs);
-		if (!bSignaled || !(*bCompleted))
+			Task->Status.Store(EMCPTaskStatus::Cancelled);
+			Task->Result = FMCPToolResult::Error(TEXT("Task authority ended before execution"));
+			Task->CompletedTime = FDateTime::UtcNow();
+			State->RunningTaskCount--;
+			Finished->Store(true);
+			return false;
+		}
+		Task->Status.Store(EMCPTaskStatus::Running);
+		Task->StartedTime = FDateTime::UtcNow();
+		FMCPInvocationScope Scope(Task->Invocation);
+		FMCPToolResult Result = Tool->Execute(Task->Parameters.IsValid()
+			? Task->Parameters.ToSharedRef() : MakeShared<FJsonObject>());
+		if (State->Stopped.Load() || Task->bCancellationRequested || !Task->Invocation->CanContinue())
 		{
-			UE_LOG(LogUnrealClaude, Error, TEXT("Task '%s' timed out after %d ms on game thread"),
-				*Task->ToolName, Task->TimeoutMs);
-			Result = FMCPToolResult::Error(FString::Printf(
-				TEXT("Task execution timed out after %d seconds"), Task->TimeoutMs / 1000));
+			Task->Status.Store(EMCPTaskStatus::Cancelled);
+			Task->Result = FMCPToolResult::Error(TEXT("Task authority ended during execution"));
 		}
 		else
 		{
-			Result = *SharedResult;
+			Task->Result = MoveTemp(Result);
+			Task->Status.Store(Task->Result.bSuccess ? EMCPTaskStatus::Completed : EMCPTaskStatus::Failed);
 		}
+		Task->CompletedTime = FDateTime::UtcNow();
+		Task->Progress.Store(100);
+		State->RunningTaskCount--;
+		Finished->Store(true);
+		return false;
+	});
+	FScopeLock Lock(&State->DispatchLock);
+	if (State->Stopped.Load())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(Handle);
 	}
 	else
 	{
-		// Normal tools: use registry's standard game thread dispatch (30s timeout)
-		Result = ToolRegistry->ExecuteTool(Task->ToolName, Params);
+		State->Dispatches.RemoveAll([](const FMCPQueuedDispatch& Dispatch) { return Dispatch.Finished->Load(); });
+		State->Dispatches.Add({Handle, Finished});
 	}
-
-	if (Task->bCancellationRequested)
-	{
-		Task->Status.Store(EMCPTaskStatus::Cancelled);
-		Task->Result = FMCPToolResult::Error(TEXT("Task cancelled during execution"));
-	}
-	else
-	{
-		Task->Status.Store(Result.bSuccess ? EMCPTaskStatus::Completed : EMCPTaskStatus::Failed);
-		Task->Result = Result;
-	}
-
-	Task->CompletedTime = FDateTime::UtcNow();
-	Task->Progress.Store(100);
-
-	FTimespan Duration = Task->CompletedTime - Task->StartedTime;
-	UE_LOG(LogUnrealClaude, Log, TEXT("Task completed: %s (status: %s, duration: %.2fs)"),
-		*Task->TaskId.ToString(),
-		*FMCPAsyncTask::StatusToString(Task->Status.Load()),
-		Duration.GetTotalSeconds());
 }
 
 void FMCPTaskQueue::CleanupOldTasks()
@@ -429,23 +421,19 @@ void FMCPTaskQueue::CleanupOldTasks()
 
 void FMCPTaskQueue::CheckTimeouts()
 {
-	FDateTime Now = FDateTime::UtcNow();
-
 	FScopeLock Lock(&TasksLock);
-	for (auto& Pair : Tasks)
+	for (const auto& Pair : Tasks)
 	{
-		TSharedPtr<FMCPAsyncTask>& Task = Pair.Value;
-		if (Task->Status.Load() == EMCPTaskStatus::Running)
+		const auto& Task = Pair.Value;
+		if (!Task->IsComplete() && (!Task->Invocation.IsValid() || !Task->Invocation->CanContinue()))
 		{
-			FTimespan Elapsed = Now - Task->StartedTime;
-			if (Elapsed.GetTotalMilliseconds() > Task->TimeoutMs)
+			Task->bCancellationRequested = true;
+			if (Task->Invocation.IsValid()) Task->Invocation->Cancel();
+			if (Task->Status.Load() == EMCPTaskStatus::Pending)
 			{
-				Task->bCancellationRequested = true;
-				Task->Status.Store(EMCPTaskStatus::TimedOut);
-				Task->CompletedTime = Now;
-				Task->Result = FMCPToolResult::Error(
-					FString::Printf(TEXT("Task timed out after %d ms"), Task->TimeoutMs));
-				UE_LOG(LogUnrealClaude, Warning, TEXT("Task timed out: %s"), *Task->TaskId.ToString());
+				Task->Result = FMCPToolResult::Error(TEXT("Task authority expired or was revoked before execution"));
+				Task->CompletedTime = FDateTime::UtcNow();
+				Task->Status.Store(EMCPTaskStatus::Cancelled);
 			}
 		}
 	}

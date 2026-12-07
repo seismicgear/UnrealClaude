@@ -1,0 +1,22 @@
+{
+  "name": "@seismicgear/unrealclaude-release-custody",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent release custody for the owned Natfii/UnrealClaude dependency fork.",
+  "engines": { "node": ">=24.23.0 <25 || >=26.14.0 <27" },
+  "scripts": {
+    "build": "node build.mjs",
+    "build:native": "node build-native.mjs",
+    "stage:runtime": "node cli.mjs stage-runtime",
+    "release": "node cli.mjs",
+    "prepare:runtime": "node vendor/constellation-sdk/scripts/prepare-sdk-runtime.mjs"
+  },
+  "dependencies": {
+    "@kuykendall/constellation-protocol": "file:vendor/constellation-sdk/packages/protocol",
+    "@noble/curves": "2.4.0",
+    "@noble/post-quantum": "0.7.1",
+    "tar-stream": "3.3.0"
+  },
+  "devDependencies": { "@types/node": "22.10.2", "typescript": "5.7.3" }
+}

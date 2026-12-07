@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "MCPToolBase.h"
 #include "HAL/ThreadSafeBool.h"
+#include "MCPBridgeSession.h"
 
 /**
  * Status of an async MCP task
@@ -65,6 +66,9 @@ struct FMCPAsyncTask
 
 	/** Flag to request cancellation */
 	FThreadSafeBool bCancellationRequested;
+
+	/** Authority and cancellation survive every dispatch hop; never serialized. */
+	TSharedPtr<FMCPExecutionContext, ESPMode::ThreadSafe> Invocation;
 
 	FMCPAsyncTask()
 		: Status(EMCPTaskStatus::Pending)
@@ -152,3 +156,4 @@ struct FMCPAsyncTask
 		return Json;
 	}
 };
+

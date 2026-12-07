@@ -29,7 +29,7 @@ static const FName ClaudeTabName("ClaudeAssistant");
 
 void FUnrealClaudeModule::StartupModule()
 {
-	UE_LOG(LogUnrealClaude, Warning, TEXT("=== UnrealClaude BUILD 20260107-1450 THREAD_TESTS_DISABLED ==="));
+	UE_LOG(LogUnrealClaude, Log, TEXT("UnrealClaude module starting"));
 
 	FUnrealClaudeCommands::Register();
 
@@ -138,11 +138,11 @@ void FUnrealClaudeModule::StartupModule()
 
 	if (FClaudeCodeRunner::IsClaudeAvailable())
 	{
-		UE_LOG(LogUnrealClaude, Log, TEXT("Claude CLI found at: %s"), *FClaudeCodeRunner::GetClaudePath());
+		UE_LOG(LogUnrealClaude, Log, TEXT("Independent Claude launcher is configured"));
 	}
 	else
 	{
-		UE_LOG(LogUnrealClaude, Warning, TEXT("Claude CLI not found. Please install with: npm install -g @anthropic-ai/claude-code"));
+		UE_LOG(LogUnrealClaude, Warning, TEXT("Configure the independently installed UnrealClaude launcher before starting a request"));
 	}
 
 	StartMCPServer();
@@ -252,3 +252,4 @@ void FUnrealClaudeModule::StopMCPServer()
 #undef LOCTEXT_NAMESPACE
 
 IMPLEMENT_MODULE(FUnrealClaudeModule, UnrealClaude)
+

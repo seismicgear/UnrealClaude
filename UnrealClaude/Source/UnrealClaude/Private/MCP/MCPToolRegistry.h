@@ -4,6 +4,8 @@
 
 #include "CoreMinimal.h"
 #include "Dom/JsonObject.h"
+#include "MCPBridgeSession.h"
+#include "Containers/Ticker.h"
 
 class FMCPTaskQueue;
 
@@ -243,6 +245,27 @@ public:
 	virtual FMCPToolResult Execute(const TSharedRef<FJsonObject>& Params) = 0;
 };
 
+/** One engine-owned tool reference; dispatch holders use an atomic refcount. */
+class FMCPRegisteredTool
+{
+public:
+	explicit FMCPRegisteredTool(TSharedPtr<IMCPTool> InTool) : Tool(MoveTemp(InTool)) {}
+	IMCPTool* Get() const { return Tool.Get(); }
+	FMCPToolInfo GetInfo() const { return Tool->GetInfo(); }
+	FMCPToolResult Execute(const TSharedRef<FJsonObject>& Params) { return Tool->Execute(Params); }
+
+private:
+	TSharedPtr<IMCPTool> Tool;
+};
+
+struct FMCPRegistryDispatch
+{
+	FTSTicker::FDelegateHandle Handle;
+	TSharedPtr<FMCPExecutionContext, ESPMode::ThreadSafe> Context;
+	TSharedPtr<FEvent, ESPMode::ThreadSafe> Completion;
+	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Finished;
+};
+
 /**
  * Registry for managing MCP tools
  */
@@ -262,7 +285,14 @@ public:
 	TArray<FMCPToolInfo> GetAllTools() const;
 
 	/** Execute a tool by name */
-	FMCPToolResult ExecuteTool(const FString& ToolName, const TSharedRef<FJsonObject>& Params);
+	FMCPToolResult ExecuteTool(const FString& ToolName, const TSharedRef<FJsonObject>& Params,
+		TSharedPtr<FMCPBridgeSession, ESPMode::ThreadSafe> Session = nullptr);
+	TSharedPtr<FMCPRegisteredTool, ESPMode::ThreadSafe> FindSharedTool(const FString& ToolName) const
+	{
+		FScopeLock Guard(&ToolsLock);
+		const auto* Found = Tools.Find(ToolName);
+		return Found ? *Found : nullptr;
+	}
 
 	/** Check if a tool exists */
 	bool HasTool(const FString& ToolName) const;
@@ -270,8 +300,9 @@ public:
 	/** Find a tool by name (returns nullptr if not found) */
 	IMCPTool* FindTool(const FString& ToolName) const
 	{
-		const TSharedPtr<IMCPTool>* Found = Tools.Find(ToolName);
-		return Found && Found->IsValid() ? Found->Get() : nullptr;
+		FScopeLock Guard(&ToolsLock);
+		const auto* Found = Tools.Find(ToolName);
+		return Found && Found->IsValid() ? (*Found)->Get() : nullptr;
 	}
 
 	/** Get the async task queue */
@@ -291,7 +322,11 @@ private:
 	void InvalidateToolCache();
 
 	/** Map of tool name to tool instance */
-	TMap<FString, TSharedPtr<IMCPTool>> Tools;
+	TMap<FString, TSharedPtr<FMCPRegisteredTool, ESPMode::ThreadSafe>> Tools;
+	mutable FCriticalSection ToolsLock;
+	FCriticalSection DispatchLock;
+	TArray<FMCPRegistryDispatch> Dispatches;
+	bool bAcceptingDispatch = true;
 
 	/** Cached tool info list for performance */
 	mutable TArray<FMCPToolInfo> CachedToolInfo;
@@ -302,3 +337,4 @@ private:
 	/** Async task queue for long-running operations */
 	TSharedPtr<FMCPTaskQueue> TaskQueue;
 };
+

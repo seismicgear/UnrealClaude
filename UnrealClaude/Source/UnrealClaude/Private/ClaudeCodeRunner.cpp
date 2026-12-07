@@ -1,6 +1,9 @@
 // Copyright Natali Caggiano. All Rights Reserved.
 
 #include "ClaudeCodeRunner.h"
+#include "UnrealClaudeSecureBootstrap.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/ScopeLock.h"
 #include "UnrealClaudeModule.h"
 #include "UnrealClaudeConstants.h"
 #include "ProjectContext.h"
@@ -31,8 +34,8 @@ FClaudeCodeRunner::FClaudeCodeRunner()
 
 FClaudeCodeRunner::~FClaudeCodeRunner()
 {
-	// Signal stop FIRST (thread-safe) before touching anything
-	StopTaskCounter.Set(1);
+	// Revoke authority before waiting on the worker or touching process handles.
+	Cancel();
 
 	// Wait for thread to exit BEFORE touching handles
 	if (Thread)
@@ -48,6 +51,13 @@ FClaudeCodeRunner::~FClaudeCodeRunner()
 
 void FClaudeCodeRunner::CleanupHandles()
 {
+	RevokeBridgeSession();
+	if (!BridgeCapabilityJson.IsEmpty())
+	{
+		FMemory::Memzero(BridgeCapabilityJson.GetCharArray().GetData(), BridgeCapabilityJson.Len() * sizeof(TCHAR));
+		BridgeCapabilityJson.Empty();
+	}
+	FScopeLock ProcessGuard(&ProcessLock);
 	if (ReadPipe || WritePipe)
 	{
 		FPlatformProcess::ClosePipe(ReadPipe, WritePipe);
@@ -63,6 +73,7 @@ void FClaudeCodeRunner::CleanupHandles()
 	if (ProcessHandle.IsValid())
 	{
 		FPlatformProcess::CloseProc(ProcessHandle);
+		ProcessHandle = FProcHandle();
 	}
 }
 
@@ -74,131 +85,17 @@ bool FClaudeCodeRunner::IsClaudeAvailable()
 
 FString FClaudeCodeRunner::GetClaudePath()
 {
-	// Cache the path to avoid repeated lookups and log spam
-	static FString CachedClaudePath;
-	static bool bHasSearched = false;
-
-	if (bHasSearched && !CachedClaudePath.IsEmpty())
-	{
-		// Only return cached path if it's valid
-		return CachedClaudePath;
-	}
-	// Allow re-search if previous search failed (CachedClaudePath is empty)
-	bHasSearched = true;
-
-	TArray<FString> PossiblePaths;
-
-#if PLATFORM_WINDOWS
-	// User profile .local/bin (Claude Code native installer location)
-	FString UserProfile = FPlatformMisc::GetEnvironmentVariable(TEXT("USERPROFILE"));
-	if (!UserProfile.IsEmpty())
-	{
-		PossiblePaths.Add(FPaths::Combine(UserProfile, TEXT(".local"), TEXT("bin"), TEXT("claude.exe")));
-	}
-
-	// npm global install location
-	FString AppData = FPlatformMisc::GetEnvironmentVariable(TEXT("APPDATA"));
-	if (!AppData.IsEmpty())
-	{
-		PossiblePaths.Add(FPaths::Combine(AppData, TEXT("npm"), TEXT("claude.cmd")));
-	}
-
-	// Local AppData npm
-	FString LocalAppData = FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"));
-	if (!LocalAppData.IsEmpty())
-	{
-		PossiblePaths.Add(FPaths::Combine(LocalAppData, TEXT("npm"), TEXT("claude.cmd")));
-	}
-
-	// User profile npm
-	if (!UserProfile.IsEmpty())
-	{
-		PossiblePaths.Add(FPaths::Combine(UserProfile, TEXT("AppData"), TEXT("Roaming"), TEXT("npm"), TEXT("claude.cmd")));
-	}
-
-	// Scan every PATH directory for claude.cmd or claude.exe as a last resort
-	FString PathEnv = FPlatformMisc::GetEnvironmentVariable(TEXT("PATH"));
-	TArray<FString> PathDirs;
-	PathEnv.ParseIntoArray(PathDirs, TEXT(";"), true);
-
-	for (const FString& Dir : PathDirs)
-	{
-		PossiblePaths.Add(FPaths::Combine(Dir, TEXT("claude.cmd")));
-		PossiblePaths.Add(FPaths::Combine(Dir, TEXT("claude.exe")));
-	}
-#else
-	// Linux/Mac: Claude Code native installer location
-	FString Home = FPlatformMisc::GetEnvironmentVariable(TEXT("HOME"));
-	if (!Home.IsEmpty())
-	{
-		PossiblePaths.Add(FPaths::Combine(Home, TEXT(".local"), TEXT("bin"), TEXT("claude")));
-	}
-
-	// Common system paths
-	PossiblePaths.Add(TEXT("/usr/local/bin/claude"));
-	PossiblePaths.Add(TEXT("/usr/bin/claude"));
-
-	// npm global install locations
-	if (!Home.IsEmpty())
-	{
-		// npm default global prefix on Linux
-		PossiblePaths.Add(FPaths::Combine(Home, TEXT(".npm-global"), TEXT("bin"), TEXT("claude")));
-		// nvm-managed node
-		PossiblePaths.Add(FPaths::Combine(Home, TEXT(".nvm"), TEXT("versions"), TEXT("node")));
-	}
-
-	// Scan every PATH directory as a last resort
-	FString PathEnv = FPlatformMisc::GetEnvironmentVariable(TEXT("PATH"));
-	TArray<FString> PathDirs;
-	PathEnv.ParseIntoArray(PathDirs, TEXT(":"), true);
-
-	for (const FString& Dir : PathDirs)
-	{
-		PossiblePaths.Add(FPaths::Combine(Dir, TEXT("claude")));
-	}
-#endif
-
-	for (const FString& Path : PossiblePaths)
-	{
-		if (IFileManager::Get().FileExists(*Path))
-		{
-			UE_LOG(LogUnrealClaude, Log, TEXT("Found Claude CLI at: %s"), *Path);
-			CachedClaudePath = Path;
-			return CachedClaudePath;
-		}
-	}
-
-	// Try using 'where' (Windows) or 'which' (Linux/Mac) as fallback
-	FString WhereOutput;
-	FString WhereErrors;
-	int32 ReturnCode;
-
-#if PLATFORM_WINDOWS
-	const TCHAR* WhichCmd = TEXT("where");
-	const TCHAR* WhichArgs = TEXT("claude");
-#else
-	// Route through /bin/sh for PATH resolution (consistent with clipboard handling)
-	const TCHAR* WhichCmd = TEXT("/bin/sh");
-	const TCHAR* WhichArgs = TEXT("-c 'which claude 2>/dev/null'");
-#endif
-
-	if (FPlatformProcess::ExecProcess(WhichCmd, WhichArgs, &ReturnCode, &WhereOutput, &WhereErrors) && ReturnCode == 0)
-	{
-		WhereOutput.TrimStartAndEndInline();
-		TArray<FString> Lines;
-		WhereOutput.ParseIntoArrayLines(Lines);
-		if (Lines.Num() > 0)
-		{
-			UE_LOG(LogUnrealClaude, Log, TEXT("Found Claude CLI via '%s': %s"), WhichCmd, *Lines[0]);
-			CachedClaudePath = Lines[0];
-			return CachedClaudePath;
-		}
-	}
-
-	UE_LOG(LogUnrealClaude, Warning, TEXT("Claude CLI not found. Please install with: npm install -g @anthropic-ai/claude-code"));
-
-	// CachedClaudePath remains empty if not found
-	return CachedClaudePath;
+	// UI availability only. PrepareLaunch independently admits all protected paths and digests.
+	const FString Configuration = FPlatformMisc::GetEnvironmentVariable(TEXT("KI_UNREALCLAUDE_BOOTSTRAP_FILE"));
+	if (Configuration.IsEmpty() || FPaths::IsRelative(Configuration)) return FString();
+	const int64 Size = IFileManager::Get().FileSize(*Configuration);
+	if (Size < 1 || Size > 16384) return FString();
+	FString Text;
+	TSharedPtr<FJsonObject> Json;
+	if (!FFileHelper::LoadFileToString(Text, *Configuration) ||
+		!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Json) || !Json.IsValid()) return FString();
+	FString Guard;
+	return Json->TryGetStringField(TEXT("guardExecutable"), Guard) && FPaths::FileExists(Guard) ? Guard : FString();
 }
 
 bool FClaudeCodeRunner::ExecuteAsync(
@@ -217,7 +114,7 @@ bool FClaudeCodeRunner::ExecuteAsync(
 	if (!IsClaudeAvailable())
 	{
 		bIsExecuting = false;
-		OnComplete.ExecuteIfBound(TEXT("Claude CLI not found. Please install with: npm install -g @anthropic-ai/claude-code"), false);
+		OnComplete.ExecuteIfBound(TEXT("Configure the independently installed UnrealClaude launcher before starting a request."), false);
 		return false;
 	}
 
@@ -230,6 +127,15 @@ bool FClaudeCodeRunner::ExecuteAsync(
 	}
 
 	CurrentConfig = Config;
+	StopTaskCounter.Reset();
+	FString AdmissionError;
+	if (!PrepareLaunch(AdmissionError))
+	{
+		CleanupHandles();
+		bIsExecuting = false;
+		OnComplete.ExecuteIfBound(AdmissionError, false);
+		return false;
+	}
 	OnCompleteDelegate = OnComplete;
 	OnProgressDelegate = OnProgress;
 
@@ -238,6 +144,7 @@ bool FClaudeCodeRunner::ExecuteAsync(
 
 	if (!Thread)
 	{
+		CleanupHandles();
 		bIsExecuting = false;
 		return false;
 	}
@@ -246,173 +153,100 @@ bool FClaudeCodeRunner::ExecuteAsync(
 
 bool FClaudeCodeRunner::ExecuteSync(const FClaudeRequestConfig& Config, FString& OutResponse)
 {
-	if (!IsClaudeAvailable())
+	// Editor HTTP and tool effects run on the game thread. Blocking that thread would deadlock admission.
+	if (IsInGameThread())
 	{
-		OutResponse = TEXT("Claude CLI not found. Please install with: npm install -g @anthropic-ai/claude-code");
+		OutResponse = TEXT("Editor requests must use ExecuteAsync on the game thread.");
 		return false;
 	}
-
-	FString ClaudePath = GetClaudePath();
-	FString CommandLine = BuildCommandLine(Config);
-
-	UE_LOG(LogUnrealClaude, Log, TEXT("Executing Claude: %s %s"), *ClaudePath, *CommandLine);
-
-	FString StdOut;
-	FString StdErr;
-	int32 ReturnCode;
-
-	FString WorkingDir = Config.WorkingDirectory;
-	if (WorkingDir.IsEmpty())
+	bool Expected = false;
+	if (!bIsExecuting.CompareExchange(Expected, true))
 	{
-		WorkingDir = FPaths::ProjectDir();
-	}
-
-	bool bSuccess = FPlatformProcess::ExecProcess(
-		*ClaudePath,
-		*CommandLine,
-		&ReturnCode,
-		&StdOut,
-		&StdErr,
-		*WorkingDir
-	);
-
-	if (bSuccess && ReturnCode == 0)
-	{
-		OutResponse = StdOut;
-		return true;
-	}
-	else
-	{
-		OutResponse = StdErr.IsEmpty() ? StdOut : StdErr;
-		UE_LOG(LogUnrealClaude, Error, TEXT("Claude execution failed: %s"), *OutResponse);
+		OutResponse = TEXT("Claude is already executing a request.");
 		return false;
 	}
+	if (Thread)
+	{
+		Thread->WaitForCompletion();
+		delete Thread;
+		Thread = nullptr;
+	}
+	CurrentConfig = Config;
+	OnCompleteDelegate.Unbind();
+	OnProgressDelegate.Unbind();
+	StopTaskCounter.Reset();
+	Init();
+	const bool Success = PrepareLaunch(OutResponse) && ExecuteProcess(OutResponse);
+	CleanupHandles();
+	bIsExecuting = false;
+	return Success;
 }
 
-// Get the plugin directory path
 static FString GetPluginDirectory()
 {
-	// Try engine plugins directly (manual install location)
-	FString EnginePluginPath = FPaths::Combine(FPaths::EnginePluginsDir(), TEXT("UnrealClaude"));
-	if (FPaths::DirectoryExists(EnginePluginPath))
-	{
-		return EnginePluginPath;
-	}
-
-	// Try engine Marketplace plugins (Epic marketplace location)
-	FString MarketplacePluginPath = FPaths::Combine(FPaths::EnginePluginsDir(), TEXT("Marketplace"), TEXT("UnrealClaude"));
-	if (FPaths::DirectoryExists(MarketplacePluginPath))
-	{
-		return MarketplacePluginPath;
-	}
-
-	// Try project plugins
-	FString ProjectPluginPath = FPaths::Combine(FPaths::ProjectPluginsDir(), TEXT("UnrealClaude"));
-	if (FPaths::DirectoryExists(ProjectPluginPath))
-	{
-		return ProjectPluginPath;
-	}
-
-	UE_LOG(LogUnrealClaude, Warning, TEXT("Could not find UnrealClaude plugin directory. Checked: %s, %s, %s"),
-		*EnginePluginPath, *MarketplacePluginPath, *ProjectPluginPath);
-	return FString();
+	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("UnrealClaude"));
+	return Plugin.IsValid() ? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir()) : FString();
 }
 
-FString FClaudeCodeRunner::BuildCommandLine(const FClaudeRequestConfig& Config)
+void FClaudeCodeRunner::RevokeBridgeSession()
 {
-	FString CommandLine;
+	FScopeLock Guard(&SessionLock);
+	if (BridgeSession.IsValid()) BridgeSession->Revoke();
+}
 
-	// Print mode (non-interactive)
-	CommandLine += TEXT("-p ");
+void FClaudeCodeRunner::TerminateChild()
+{
+	FScopeLock Guard(&ProcessLock);
+	if (ProcessHandle.IsValid()) FPlatformProcess::TerminateProc(ProcessHandle, true);
+}
 
-	// Verbose mode to show thinking (required by stream-json output format)
-	CommandLine += TEXT("--verbose ");
+bool FClaudeCodeRunner::IsChildRunning()
+{
+	FScopeLock Guard(&ProcessLock);
+	return ProcessHandle.IsValid() && FPlatformProcess::IsProcRunning(ProcessHandle);
+}
 
-	// Skip permissions if requested
-	if (Config.bSkipPermissions)
+bool FClaudeCodeRunner::PrepareLaunch(FString& Error)
+{
+	Bootstrap = MakeUnique<FUnrealClaudeSecureBootstrap>();
+	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	if (!FUnrealClaudeSecureBootstrap::Load(Project, *Bootstrap, Error)) return false;
+	FString WorkingDirectory = CurrentConfig.WorkingDirectory.IsEmpty() ? Project :
+		FPaths::ConvertRelativePathToFull(CurrentConfig.WorkingDirectory);
+	FPaths::NormalizeDirectoryName(WorkingDirectory);
+	FString CanonicalProject = Project;
+	FPaths::NormalizeDirectoryName(CanonicalProject);
+	FPaths::CollapseRelativeDirectories(WorkingDirectory);
+	FPaths::CollapseRelativeDirectories(CanonicalProject);
+#if PLATFORM_WINDOWS
+	const bool SameProject = WorkingDirectory.Equals(CanonicalProject, ESearchCase::IgnoreCase);
+#else
+	const bool SameProject = WorkingDirectory == CanonicalProject;
+#endif
+	if (!SameProject || GetPluginDirectory().IsEmpty() || !FUnrealClaudeModule::IsAvailable())
 	{
-		CommandLine += TEXT("--dangerously-skip-permissions ");
+		Error = TEXT("The launched client must remain bound to this editor project.");
+		return false;
 	}
-
-	// Always use stream-json for structured NDJSON output
-	// This enables real-time parsing of text, tool_use, and tool_result events
-	CommandLine += TEXT("--output-format stream-json ");
-	CommandLine += TEXT("--input-format stream-json ");
-
-	// MCP config for editor tools
-	FString PluginDir = GetPluginDirectory();
-	if (!PluginDir.IsEmpty())
+	CurrentConfig.WorkingDirectory = CanonicalProject;
+	const TSharedPtr<FUnrealClaudeMCPServer> Server = FUnrealClaudeModule::Get().GetMCPServer();
+	if (!Server.IsValid() || !Server->GetToolRegistry().IsValid())
 	{
-		FString MCPBridgePath = FPaths::Combine(PluginDir, TEXT("Resources"), TEXT("mcp-bridge"), TEXT("index.js"));
-		FPaths::NormalizeFilename(MCPBridgePath);
-		MCPBridgePath = FPaths::ConvertRelativePathToFull(MCPBridgePath);
-
-		if (FPaths::FileExists(MCPBridgePath))
-		{
-			// Write MCP config to temp file (Claude CLI needs a file path)
-			FString MCPConfigDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("UnrealClaude"));
-			IFileManager::Get().MakeDirectory(*MCPConfigDir, true);
-
-			FString MCPConfigPath = FPaths::Combine(MCPConfigDir, TEXT("mcp-config.json"));
-			FString MCPConfigContent = FString::Printf(
-				TEXT("{\n  \"mcpServers\": {\n    \"unrealclaude\": {\n      \"command\": \"node\",\n      \"args\": [\"%s\"],\n      \"env\": {\n        \"UNREAL_MCP_URL\": \"http://localhost:%d\"\n      }\n    }\n  }\n}"),
-				*MCPBridgePath.Replace(TEXT("\\"), TEXT("/")),
-				UnrealClaudeConstants::MCPServer::DefaultPort
-			);
-
-			if (FFileHelper::SaveStringToFile(MCPConfigContent, *MCPConfigPath))
-			{
-				// Convert to absolute path - FPaths::ProjectSavedDir() returns a relative path on macOS
-				// which UE resolves internally, but external processes (Claude CLI) need the full path
-				FString AbsConfigPath = FPaths::ConvertRelativePathToFull(MCPConfigPath);
-				FString EscapedConfigPath = AbsConfigPath.Replace(TEXT("\\"), TEXT("/"));
-				CommandLine += FString::Printf(TEXT("--mcp-config \"%s\" "), *EscapedConfigPath);
-				UE_LOG(LogUnrealClaude, Log, TEXT("MCP config written to: %s"), *MCPConfigPath);
-			}
-			else
-			{
-				UE_LOG(LogUnrealClaude, Warning, TEXT("Failed to write MCP config to: %s"), *MCPConfigPath);
-			}
-		}
-		else
-		{
-			UE_LOG(LogUnrealClaude, Warning, TEXT("MCP bridge not found at: %s"), *MCPBridgePath);
-		}
+		Error = TEXT("The authenticated editor listener is unavailable.");
+		return false;
 	}
-
-	// Allowed tools - add MCP tools
-	TArray<FString> AllTools = Config.AllowedTools;
-	AllTools.Add(TEXT("mcp__unrealclaude__*")); // Allow all unrealclaude MCP tools
-	if (AllTools.Num() > 0)
+	TArray<FString> AllowedOperations;
+	for (const FMCPToolInfo& Tool : Server->GetToolRegistry()->GetAllTools()) AllowedOperations.Add(Tool.Name);
+	FScopeLock Guard(&SessionLock);
+	BridgeSession = Server->CreateBridgeSession(CanonicalProject, AllowedOperations, BridgeCapabilityJson);
+	if (!BridgeSession.IsValid())
 	{
-		CommandLine += FString::Printf(TEXT("--allowedTools \"%s\" "), *FString::Join(AllTools, TEXT(",")));
+		Error = TEXT("Could not issue a project-bound bridge session.");
+		return false;
 	}
-
-	// Write prompts to files to avoid command line length limits (Error 206)
-	FString TempDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("UnrealClaude"));
-	IFileManager::Get().MakeDirectory(*TempDir, true);
-
-	// System prompt - write to file
-	if (!Config.SystemPrompt.IsEmpty())
-	{
-		FString SystemPromptPath = FPaths::Combine(TempDir, TEXT("system-prompt.txt"));
-		if (FFileHelper::SaveStringToFile(Config.SystemPrompt, *SystemPromptPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
-		{
-			SystemPromptFilePath = SystemPromptPath;
-			UE_LOG(LogUnrealClaude, Log, TEXT("System prompt written to: %s (%d chars)"), *SystemPromptPath, Config.SystemPrompt.Len());
-		}
-	}
-
-	// User prompt - write to file
-	FString PromptPath = FPaths::Combine(TempDir, TEXT("prompt.txt"));
-	if (FFileHelper::SaveStringToFile(Config.Prompt, *PromptPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
-	{
-		PromptFilePath = PromptPath;
-		UE_LOG(LogUnrealClaude, Log, TEXT("Prompt written to: %s (%d chars)"), *PromptPath, Config.Prompt.Len());
-	}
-
-	// Don't add prompts to command line - we'll pipe them via stdin
-	return CommandLine;
+	LaunchSessionId = BridgeSession->GetSessionId();
+	Error.Empty();
+	return true;
 }
 
 FString FClaudeCodeRunner::BuildStreamJsonPayload(const FString& TextPrompt, const TArray<FString>& ImagePaths)
@@ -664,8 +498,7 @@ FString FClaudeCodeRunner::ParseStreamJsonOutput(const FString& RawOutput)
 	}
 
 	// Last resort: return a user-friendly error instead of raw NDJSON
-	UE_LOG(LogUnrealClaude, Warning, TEXT("Failed to parse stream-json output (%d chars). Raw output logged below:"), RawOutput.Len());
-	UE_LOG(LogUnrealClaude, Warning, TEXT("%s"), *RawOutput.Left(2000));
+	UE_LOG(LogUnrealClaude, Warning, TEXT("Failed to parse stream-json output (%d chars)"), RawOutput.Len());
 	return TEXT("Error: Failed to parse Claude's response. Check the Output Log for details.");
 }
 
@@ -680,7 +513,7 @@ void FClaudeCodeRunner::ParseAndEmitNdjsonLine(const FString& JsonLine)
 	TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(JsonLine);
 	if (!FJsonSerializer::Deserialize(Reader, JsonObj) || !JsonObj.IsValid())
 	{
-		UE_LOG(LogUnrealClaude, Verbose, TEXT("NDJSON: Non-JSON line (skipping): %.200s"), *JsonLine);
+		UE_LOG(LogUnrealClaude, Verbose, TEXT("NDJSON: Skipping a non-JSON line (%d chars)"), JsonLine.Len());
 		return;
 	}
 
@@ -1011,21 +844,9 @@ void FClaudeCodeRunner::ParseAndEmitNdjsonLine(const FString& JsonLine)
 
 void FClaudeCodeRunner::Cancel()
 {
-	// Signal stop first - ReadProcessOutput() checks this and will exit its loop
 	StopTaskCounter.Set(1);
-
-	// Terminate the process to unblock any pending pipe reads
-	// Don't close pipes/handles here - ExecuteProcess() on the worker thread
-	// will handle cleanup after ReadProcessOutput() returns
-	if (ProcessHandle.IsValid())
-	{
-		FPlatformProcess::TerminateProc(ProcessHandle, true);
-	}
-
-	// Clear watchdog state so IsSilenceWarningActive() stops reporting the stale
-	// silence window on the next request. LastPipeActivityMillis is otherwise only
-	// re-seeded inside LaunchProcess, which leaves a window where the Slate tick
-	// still sees 60+s of "silence" and the orange banner latches on immediately.
+	RevokeBridgeSession();
+	TerminateChild();
 	LastPipeActivityMillis.Store(0);
 	bSilenceBannerLatched.Store(false);
 	bHangDiagnosticLogged.Store(false);
@@ -1034,7 +855,6 @@ void FClaudeCodeRunner::Cancel()
 bool FClaudeCodeRunner::Init()
 {
 	// bIsExecuting is already set by ExecuteAsync (thread-safe)
-	StopTaskCounter.Reset();
 	bRefusalDetected.Store(false);
 	NdjsonLineBuffer.Empty();
 	AccumulatedResponseText.Empty();
@@ -1043,13 +863,16 @@ bool FClaudeCodeRunner::Init()
 
 uint32 FClaudeCodeRunner::Run()
 {
-	ExecuteProcess();
+	FString Response;
+	const bool Success = ExecuteProcess(Response);
+	CleanupHandles();
+	ReportCompletion(Response, Success);
 	return 0;
 }
 
 void FClaudeCodeRunner::Stop()
 {
-	StopTaskCounter.Increment();
+	Cancel();
 }
 
 void FClaudeCodeRunner::Exit()
@@ -1100,32 +923,10 @@ FString FClaudeCodeRunner::BuildHangDiagnostic(
 	int32 TaskQueueRunning,
 	int32 TaskQueueCompleted)
 {
-	auto HeadSlice = [](const FString& S, int32 N) -> FString
-	{
-		return S.Len() <= N ? S : S.Left(N);
-	};
-	auto TailSlice = [](const FString& S, int32 N) -> FString
-	{
-		return S.Len() <= N ? S : S.Right(N);
-	};
-	auto EscapeForSingleLine = [](const FString& S) -> FString
-	{
-		return S.Replace(TEXT("\r"), TEXT("\\r")).Replace(TEXT("\n"), TEXT("\\n"));
-	};
-
-	constexpr int32 PreviewChars = 500;
-	const FString PayloadHead = EscapeForSingleLine(HeadSlice(StdinPayload, PreviewChars));
-	const FString PayloadTail = EscapeForSingleLine(TailSlice(StdinPayload, PreviewChars));
-	const FString BufferTail = EscapeForSingleLine(TailSlice(NdjsonLineBufferSnapshot, PreviewChars));
-
 	return FString::Printf(
-		TEXT("[SilenceWatchdog] silence_sec=%d proc_running=%s payload_bytes=%d buffer_bytes=%d mcp_queue=%d/%d/%d payload_head=\"%s\" payload_tail=\"%s\" buffer_tail=\"%s\""),
-		FMath::FloorToInt(SilenceSeconds),
-		bProcRunning ? TEXT("true") : TEXT("false"),
-		StdinPayload.Len(),
-		NdjsonLineBufferSnapshot.Len(),
-		TaskQueuePending, TaskQueueRunning, TaskQueueCompleted,
-		*PayloadHead, *PayloadTail, *BufferTail);
+		TEXT("[SilenceWatchdog] silence_sec=%d proc_running=%s payload_chars=%d buffer_chars=%d mcp_queue=%d/%d/%d"),
+		FMath::FloorToInt(SilenceSeconds), bProcRunning ? TEXT("true") : TEXT("false"),
+		StdinPayload.Len(), NdjsonLineBufferSnapshot.Len(), TaskQueuePending, TaskQueueRunning, TaskQueueCompleted);
 }
 
 bool FClaudeCodeRunner::MaybeFireSilenceWatchdog(double NowPlatformSeconds)
@@ -1175,11 +976,11 @@ bool FClaudeCodeRunner::MaybeFireSilenceWatchdog(double NowPlatformSeconds)
 
 	const FString Diag = BuildHangDiagnostic(
 		SilenceSec,
-		FPlatformProcess::IsProcRunning(ProcessHandle),
-		LastStdinPayload,
+		IsChildRunning(),
+		FString(),
 		NdjsonLineBuffer,
 		Pending, Running, Completed);
-	UE_LOG(LogUnrealClaude, Warning, TEXT("%s"), *Diag);
+	UE_LOG(LogUnrealClaude, Warning, TEXT("%s sent_payload_chars=%d"), *Diag, LastStdinPayloadLength);
 	return true;
 }
 
@@ -1205,42 +1006,77 @@ bool FClaudeCodeRunner::CreateProcessPipes()
 	return true;
 }
 
-bool FClaudeCodeRunner::LaunchProcess(const FString& FullCommand, const FString& WorkingDir)
+bool FClaudeCodeRunner::LaunchProcess(const FString& WorkingDir)
 {
-	FString ClaudePath = GetClaudePath();
-
-	// FPlatformProcess::CreateProc takes the URL (executable) and Params separately
-	FString Params = FullCommand;
-
-	ProcessHandle = FPlatformProcess::CreateProc(
-		*ClaudePath,
-		*Params,
-		false,    // bLaunchDetached
-		false,    // bLaunchHidden
-		true,     // bLaunchReallyHidden
-		nullptr,  // OutProcessID
-		0,        // PriorityModifier
-		*WorkingDir,
-		WritePipe,    // PipeWriteChild - child's stdout goes here
-		StdInReadPipe // PipeReadChild - child reads stdin from here
-	);
-
-	if (!ProcessHandle.IsValid())
+	if (!Bootstrap || StopTaskCounter.GetValue()) return false;
+	// Re-read pins immediately before launch. No path discovery, shell, global env mutation or fallback.
+	FUnrealClaudeSecureBootstrap Fresh;
+	if (!FUnrealClaudeSecureBootstrap::Load(WorkingDir, Fresh, ExecutionError)) return false;
+	*Bootstrap = MoveTemp(Fresh);
+	uint32 ProcessId = 0;
 	{
-		UE_LOG(LogUnrealClaude, Error, TEXT("Failed to create Claude process"));
-		UE_LOG(LogUnrealClaude, Error, TEXT("Claude Path: %s"), *ClaudePath);
-		UE_LOG(LogUnrealClaude, Error, TEXT("Params: %s"), *Params);
-		UE_LOG(LogUnrealClaude, Error, TEXT("Working directory: %s"), *WorkingDir);
-		return false;
+		FScopeLock Guard(&ProcessLock);
+		ProcessHandle = FPlatformProcess::CreateProc(*Bootstrap->GuardExecutable, *Bootstrap->Arguments(),
+			false, false, true, &ProcessId, 0, *WorkingDir, WritePipe, StdInReadPipe);
+		if (!ProcessHandle.IsValid()) return false;
 	}
-
-	// Reset watchdog state for this new subprocess
+	{
+		FScopeLock Guard(&SessionLock);
+		if (StopTaskCounter.GetValue() || !BridgeSession.IsValid() || !BridgeSession->BindProcess(ProcessId))
+		{
+			if (BridgeSession.IsValid()) BridgeSession->Revoke();
+			TerminateChild();
+			return false;
+		}
+	}
 	bSilenceBannerLatched.Store(false);
 	bHangDiagnosticLogged.Store(false);
-	LastPipeActivityMillis.Store(static_cast<int64>(FPlatformTime::Seconds() * 1000.0));
-	LastStdinPayload.Empty();
-
+	ProcessStartedAt = FPlatformTime::Seconds();
+	LastPipeActivityMillis.Store(static_cast<int64>(ProcessStartedAt * 1000.0));
+	LastStdinPayloadLength = 0;
 	return true;
+}
+
+bool FClaudeCodeRunner::WritePrivateInput(const FString& Text)
+{
+	if (!StdInWritePipe || StopTaskCounter.GetValue() || !IsChildRunning()) return false;
+	FTCHARToUTF8 Bytes(*Text);
+	int32 Offset = 0;
+	while (Offset < Bytes.Length())
+	{
+		if (StopTaskCounter.GetValue() || !IsChildRunning()) return false;
+		const int32 Count = FMath::Min(16384, Bytes.Length() - Offset);
+		int32 Written = 0;
+		if (!FPlatformProcess::WritePipe(StdInWritePipe, reinterpret_cast<const uint8*>(Bytes.Get()) + Offset, Count, &Written) || Written < 1) return false;
+		Offset += Written;
+	}
+	return true;
+}
+
+bool FClaudeCodeRunner::AwaitLaunchAdmission()
+{
+	FString Response;
+	const double Deadline = FPlatformTime::Seconds() + 30.0;
+	while (!StopTaskCounter.GetValue() && IsChildRunning() && FPlatformTime::Seconds() < Deadline)
+	{
+		Response += FPlatformProcess::ReadPipe(ReadPipe);
+		if (Response.Len() > 65536) break;
+		int32 Newline = INDEX_NONE;
+		if (Response.FindChar(TEXT('\n'), Newline))
+		{
+			// Only the independently installed launcher can emit this before loading client code.
+			TSharedPtr<FJsonObject> Json;
+			if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Response.Left(Newline)), Json) || !Json.IsValid() || Json->Values.Num() != 2) break;
+			FString Type, Session;
+			if (!Json->TryGetStringField(TEXT("type"), Type) || Type != TEXT("unrealclaude_ready") ||
+				!Json->TryGetStringField(TEXT("sessionId"), Session) || Session != LaunchSessionId) break;
+			PendingProcessOutput = Response.Mid(Newline + 1);
+			return true;
+		}
+		FPlatformProcess::Sleep(0.01f);
+	}
+	ExecutionError = TEXT("The owned launcher did not admit the signed release and confined client.");
+	return false;
 }
 
 FString FClaudeCodeRunner::ReadProcessOutput()
@@ -1253,7 +1089,21 @@ FString FClaudeCodeRunner::ReadProcessOutput()
 
 	while (!StopTaskCounter.GetValue())
 	{
-		FString OutputChunk = FPlatformProcess::ReadPipe(ReadPipe);
+		if (CurrentConfig.TimeoutSeconds > 0 && FPlatformTime::Seconds() - ProcessStartedAt >= CurrentConfig.TimeoutSeconds)
+		{
+			ExecutionError = TEXT("Claude request timed out.");
+			Cancel();
+			break;
+		}
+		FString OutputChunk = MoveTemp(PendingProcessOutput);
+		PendingProcessOutput.Empty();
+		OutputChunk += FPlatformProcess::ReadPipe(ReadPipe);
+		if (FullOutput.Len() + OutputChunk.Len() > 64 * 1024 * 1024 || NdjsonLineBuffer.Len() + OutputChunk.Len() > 8 * 1024 * 1024)
+		{
+			ExecutionError = TEXT("Claude output exceeded the bounded response size.");
+			Cancel();
+			break;
+		}
 
 		if (!OutputChunk.IsEmpty())
 		{
@@ -1281,13 +1131,15 @@ FString FClaudeCodeRunner::ReadProcessOutput()
 			MaybeFireSilenceWatchdog(FPlatformTime::Seconds());
 		}
 
-		if (!FPlatformProcess::IsProcRunning(ProcessHandle))
+		if (!IsChildRunning())
 		{
+			RevokeBridgeSession();
 			// Drain any output the child wrote between our last read and its exit
 			FString RemainingOutput = FPlatformProcess::ReadPipe(ReadPipe);
 			while (!RemainingOutput.IsEmpty())
 			{
 				RecordPipeActivity();
+				if (FullOutput.Len() + RemainingOutput.Len() > 64 * 1024 * 1024) { ExecutionError = TEXT("Claude output exceeded the bounded response size."); break; }
 				FullOutput += RemainingOutput;
 				NdjsonLineBuffer += RemainingOutput;
 				RemainingOutput = FPlatformProcess::ReadPipe(ReadPipe);
@@ -1355,137 +1207,81 @@ void FClaudeCodeRunner::ReportCompletion(const FString& Output, bool bSuccess)
 	});
 }
 
-void FClaudeCodeRunner::ExecuteProcess()
+bool FClaudeCodeRunner::ExecuteProcess(FString& OutResponse)
 {
-	FString ClaudePath = GetClaudePath();
-
-	if (ClaudePath.IsEmpty())
+	ExecutionError.Empty();
+	if (!Bootstrap || !CreateProcessPipes() || !LaunchProcess(CurrentConfig.WorkingDirectory))
 	{
-		ReportError(TEXT("Claude CLI not found. Please install with: npm install -g @anthropic-ai/claude-code"));
-		return;
+		RevokeBridgeSession();
+		OutResponse = ExecutionError.IsEmpty() ? TEXT("Could not start the owned UnrealClaude launcher.") : ExecutionError;
+		return false;
 	}
-
-	if (!IFileManager::Get().FileExists(*ClaudePath))
+	TSharedPtr<FJsonObject> Bridge;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(BridgeCapabilityJson), Bridge) || !Bridge.IsValid())
 	{
-		UE_LOG(LogUnrealClaude, Error, TEXT("Claude path no longer exists: %s"), *ClaudePath);
-		ReportError(FString::Printf(TEXT("Claude CLI path invalid: %s"), *ClaudePath));
-		return;
+		Cancel();
+		OutResponse = TEXT("Could not encode bridge authority.");
+		return false;
 	}
-
-	FString CommandLine = BuildCommandLine(CurrentConfig);
-
-	UE_LOG(LogUnrealClaude, Log, TEXT("Async executing Claude: %s %s"), *ClaudePath, *CommandLine);
-
-	// Set working directory - convert to absolute path since FPaths::ProjectDir()
-	// returns a relative path on macOS that external processes can't resolve
-	FString WorkingDir = CurrentConfig.WorkingDirectory;
-	if (WorkingDir.IsEmpty())
+	TSharedPtr<FJsonObject> Cli = MakeShared<FJsonObject>();
+	TArray<FString> Tools = CurrentConfig.AllowedTools;
+	Tools.AddUnique(TEXT("mcp__unrealclaude__*"));
+	TArray<TSharedPtr<FJsonValue>> Allowed;
+	for (const FString& Tool : Tools) Allowed.Add(MakeShared<FJsonValueString>(Tool));
+	Cli->SetArrayField(TEXT("allowedTools"), Allowed);
+	Cli->SetBoolField(TEXT("skipPermissions"), CurrentConfig.bSkipPermissions);
+	TSharedPtr<FJsonObject> Frame = MakeShared<FJsonObject>();
+	Frame->SetStringField(TEXT("schema"), TEXT("ki.unrealclaude.launch.v1"));
+	Frame->SetStringField(TEXT("projectDirectory"), CurrentConfig.WorkingDirectory);
+	Frame->SetStringField(TEXT("pluginDirectory"), GetPluginDirectory());
+	Frame->SetObjectField(TEXT("bridge"), Bridge);
+	Frame->SetObjectField(TEXT("cli"), Cli);
+	FString BootstrapLine;
+	const auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&BootstrapLine);
+	FJsonSerializer::Serialize(Frame.ToSharedRef(), Writer);
+	BootstrapLine += TEXT("\n");
+	const bool Sent = BootstrapLine.Len() <= 65536 && WritePrivateInput(BootstrapLine);
+	FMemory::Memzero(BootstrapLine.GetCharArray().GetData(), BootstrapLine.Len() * sizeof(TCHAR));
+	BootstrapLine.Empty();
+	FMemory::Memzero(BridgeCapabilityJson.GetCharArray().GetData(), BridgeCapabilityJson.Len() * sizeof(TCHAR));
+	BridgeCapabilityJson.Empty();
+	Frame.Reset();
+	Bridge.Reset();
+	if (!Sent || !AwaitLaunchAdmission())
 	{
-		WorkingDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+		Cancel();
+		OutResponse = ExecutionError.IsEmpty() ? TEXT("Owned launcher admission failed.") : ExecutionError;
+		return false;
 	}
-
-	if (!CreateProcessPipes())
+	// Preserve the existing prompt bytes and stream-json semantics, entirely in anonymous IPC.
+	FString TextPrompt;
+	if (!CurrentConfig.SystemPrompt.IsEmpty()) TextPrompt = FString::Printf(TEXT("[CONTEXT]\n%s\n[/CONTEXT]\n\n"), *CurrentConfig.SystemPrompt);
+	TextPrompt += CurrentConfig.Prompt;
+	FString Payload = BuildStreamJsonPayload(TextPrompt, CurrentConfig.AttachedImagePaths);
+	LastStdinPayloadLength = Payload.Len();
+	if (!WritePrivateInput(Payload))
 	{
-		ReportError(TEXT("Failed to create pipe for Claude process"));
-		return;
+		Cancel();
+		OutResponse = TEXT("The client input pipe closed before the request was delivered.");
+		return false;
 	}
-
-	UE_LOG(LogUnrealClaude, Log, TEXT("Full command: %s %s"), *ClaudePath, *CommandLine);
-	UE_LOG(LogUnrealClaude, Log, TEXT("Working directory: %s"), *WorkingDir);
-
-	if (!LaunchProcess(CommandLine, WorkingDir))
+	Payload.Empty();
+	TextPrompt.Empty();
+	FPlatformProcess::ClosePipe(StdInReadPipe, StdInWritePipe);
+	StdInReadPipe = nullptr;
+	StdInWritePipe = nullptr;
+	const FString FullOutput = ReadProcessOutput();
+	RevokeBridgeSession();
+	OutResponse = AccumulatedResponseText;
+	if (OutResponse.IsEmpty() && !FullOutput.IsEmpty()) OutResponse = ParseStreamJsonOutput(FullOutput);
+	int32 ExitCode = -1;
+	bool HasExit = false;
 	{
-		CleanupHandles();
-
-		FString ErrorMsg = FString::Printf(
-			TEXT("Failed to start Claude process.\n\n")
-			TEXT("Claude Path: %s\n")
-			TEXT("Working Dir: %s\n\n")
-			TEXT("Command (truncated): %.200s..."),
-			*ClaudePath,
-			*WorkingDir,
-			*CommandLine
-		);
-		ReportError(ErrorMsg);
-		return;
+		FScopeLock Guard(&ProcessLock);
+		if (ProcessHandle.IsValid()) HasExit = FPlatformProcess::GetProcReturnCode(ProcessHandle, &ExitCode);
 	}
-
-	// Write prompt to stdin as stream-json NDJSON payload
-	if (StdInWritePipe)
-	{
-		// Build the text portion of the prompt (system context + user message)
-		FString TextPrompt;
-		if (!SystemPromptFilePath.IsEmpty())
-		{
-			FString SystemPromptContent;
-			if (FFileHelper::LoadFileToString(SystemPromptContent, *SystemPromptFilePath))
-			{
-				TextPrompt = FString::Printf(TEXT("[CONTEXT]\n%s\n[/CONTEXT]\n\n"), *SystemPromptContent);
-			}
-		}
-		if (!PromptFilePath.IsEmpty())
-		{
-			FString PromptContent;
-			if (FFileHelper::LoadFileToString(PromptContent, *PromptFilePath))
-			{
-				TextPrompt += PromptContent;
-			}
-		}
-
-		// Always use stream-json payload (handles text-only and image cases uniformly)
-		FString StdinPayload = BuildStreamJsonPayload(TextPrompt, CurrentConfig.AttachedImagePaths);
-		// Cache the stdin payload for the silence watchdog diagnostic.
-		LastStdinPayload = StdinPayload;
-
-		if (!StdinPayload.IsEmpty())
-		{
-			FTCHARToUTF8 Utf8Payload(*StdinPayload);
-			int32 BytesWritten = 0;
-			bool bWritten = FPlatformProcess::WritePipe(StdInWritePipe, (const uint8*)Utf8Payload.Get(), Utf8Payload.Length(), &BytesWritten);
-			UE_LOG(LogUnrealClaude, Log, TEXT("Wrote to Claude stdin (stream-json, success=%d, %d/%d bytes, images: %d, system: %d chars, user: %d chars)"),
-				bWritten, BytesWritten, Utf8Payload.Length(), CurrentConfig.AttachedImagePaths.Num(),
-				CurrentConfig.SystemPrompt.Len(), CurrentConfig.Prompt.Len());
-		}
-
-		// Close stdin write pipe to signal EOF to Claude
-		// We close the entire stdin pipe pair since child has the read end
-		FPlatformProcess::ClosePipe(StdInReadPipe, StdInWritePipe);
-		StdInReadPipe = nullptr;
-		StdInWritePipe = nullptr;
-	}
-
-	SystemPromptFilePath.Empty();
-	PromptFilePath.Empty();
-
-	// Read output until process completes (NDJSON events parsed during reading)
-	FString FullOutput = ReadProcessOutput();
-
-	// Use accumulated response text from parsed NDJSON events
-	// Falls back to legacy ParseStreamJsonOutput if no events were parsed
-	FString ResponseText = AccumulatedResponseText;
-	if (ResponseText.IsEmpty() && !FullOutput.IsEmpty())
-	{
-		// Fallback: try legacy parsing in case NDJSON format wasn't as expected
-		ResponseText = ParseStreamJsonOutput(FullOutput);
-		UE_LOG(LogUnrealClaude, Log, TEXT("NDJSON parser produced no text, fell back to legacy parser (%d chars)"),
-			ResponseText.Len());
-	}
-
-	int32 ExitCode = 0;
-	FPlatformProcess::GetProcReturnCode(ProcessHandle, &ExitCode);
-
-	if (ReadPipe || WritePipe)
-	{
-		FPlatformProcess::ClosePipe(ReadPipe, WritePipe);
-		ReadPipe = nullptr;
-		WritePipe = nullptr;
-	}
-	FPlatformProcess::CloseProc(ProcessHandle);
-
-	// Report completion with parsed response text
-	// A refusal is treated as a failure to prevent the refused exchange from being saved
-	bool bSuccess = (ExitCode == 0) && !StopTaskCounter.GetValue() && !bRefusalDetected.Load();
-	ReportCompletion(ResponseText, bSuccess);
+	if (!ExecutionError.IsEmpty()) OutResponse = ExecutionError;
+	return HasExit && ExitCode == 0 && ExecutionError.IsEmpty() && !StopTaskCounter.GetValue() && !bRefusalDetected.Load();
 }
 
 // FClaudeCodeSubsystem is now in ClaudeSubsystem.cpp

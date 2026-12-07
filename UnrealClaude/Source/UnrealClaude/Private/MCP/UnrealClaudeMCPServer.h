@@ -6,6 +6,7 @@
 #include "HttpServerModule.h"
 #include "IHttpRouter.h"
 #include "UnrealClaudeConstants.h"
+#include "MCPBridgeSession.h"
 
 class FMCPToolRegistry;
 
@@ -34,9 +35,15 @@ public:
 	/** Get the tool registry */
 	TSharedPtr<FMCPToolRegistry> GetToolRegistry() const { return ToolRegistry; }
 
+	/** Issue only to the runner; credentials must travel through its private child pipe. */
+	TSharedPtr<FMCPBridgeSession, ESPMode::ThreadSafe> CreateBridgeSession(
+		const FString& ProjectDirectory, const TArray<FString>& AllowedTools, FString& OutCapabilityJson);
+
 private:
 	/** Setup HTTP routes */
 	void SetupRoutes();
+	TSharedPtr<FMCPBridgeSession, ESPMode::ThreadSafe> AdmitRequest(
+		const FHttpServerRequest& Request, const FString& ToolName = FString());
 
 	/** Handle GET /mcp/tools - List all available tools */
 	bool HandleListTools(const FHttpServerRequest& Request, const FHttpResultCallback& OnComplete);
@@ -66,6 +73,9 @@ private:
 	TSharedPtr<FMCPToolRegistry> ToolRegistry;
 
 	/** Server state */
-	bool bIsRunning;
+	TAtomic<bool> bIsRunning;
 	uint32 ServerPort;
+	FCriticalSection SessionsLock;
+	TMap<FString, TSharedPtr<FMCPBridgeSession, ESPMode::ThreadSafe>> Sessions;
 };
+

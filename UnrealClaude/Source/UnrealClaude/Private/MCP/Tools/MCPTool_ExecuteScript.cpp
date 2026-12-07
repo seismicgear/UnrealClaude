@@ -8,6 +8,10 @@
 
 FMCPToolResult FMCPTool_ExecuteScript::Execute(const TSharedRef<FJsonObject>& Params)
 {
+	if (!FMCPInvocationScope::Allows(TEXT("execute_script")))
+	{
+		return FMCPToolResult::Error(TEXT("Script execution is no longer authorized"));
+	}
 	// `_sync` flag is set by the task queue when invoking us back to actually run the script
 	bool bSync = false;
 	Params->TryGetBoolField(TEXT("_sync"), bSync);
@@ -154,3 +158,4 @@ FMCPToolResult FMCPTool_ExecuteScript::ExecuteSync(const TSharedRef<FJsonObject>
 		return ErrorResult;
 	}
 }
+

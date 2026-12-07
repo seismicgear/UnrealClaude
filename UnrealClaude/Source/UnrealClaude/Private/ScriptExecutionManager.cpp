@@ -7,6 +7,7 @@
 #include "UnrealClaudeUtils.h"
 #include "JsonUtils.h"
 #include "MCP/MCPParamValidator.h"
+#include "MCP/MCPBridgeSession.h"
 
 #include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
@@ -51,6 +52,10 @@ FScriptExecutionResult FScriptExecutionManager::ExecuteScript(
 	const FString& ScriptContent,
 	const FString& Description)
 {
+	if (!FMCPInvocationScope::CanContinue())
+	{
+		return FScriptExecutionResult::Error(TEXT("Script authority ended before execution"));
+	}
 	FString FinalDescription = Description;
 	if (FinalDescription.IsEmpty())
 	{
@@ -60,6 +65,12 @@ FScriptExecutionResult FScriptExecutionManager::ExecuteScript(
 	if (!ShowPermissionDialog(ScriptContent, Type, FinalDescription))
 	{
 		return FScriptExecutionResult::Error(TEXT("Script execution denied by user"));
+	}
+	// Permission dialogs run a nested editor loop. Stop, child exit or expiry
+	// during the dialog revokes the original invocation even if Approved is clicked.
+	if (!FMCPInvocationScope::CanContinue())
+	{
+		return FScriptExecutionResult::Error(TEXT("Script authority ended while awaiting approval"));
 	}
 
 	FScriptExecutionResult Result;
@@ -248,6 +259,12 @@ bool FScriptExecutionManager::TriggerLiveCodingCompile(FString& OutErrorLog)
 	FLiveCodingOutputCapture OutputCapture;
 	GLog->AddOutputDevice(&OutputCapture);
 
+	if (!FMCPInvocationScope::CanContinue())
+	{
+		GLog->RemoveOutputDevice(&OutputCapture);
+		OutErrorLog = TEXT("Script authority ended before compilation");
+		return false;
+	}
 	LiveCoding->Compile(ELiveCodingCompileFlags::None, nullptr);
 
 	// LiveCoding compiles asynchronously; poll IsCompiling until done or timeout
@@ -257,6 +274,12 @@ bool FScriptExecutionManager::TriggerLiveCodingCompile(FString& OutErrorLog)
 
 	while (LiveCoding->IsCompiling() && WaitTime < MaxWait)
 	{
+		if (!FMCPInvocationScope::CanContinue())
+		{
+			GLog->RemoveOutputDevice(&OutputCapture);
+			OutErrorLog = TEXT("Script authority ended during compilation");
+			return false;
+		}
 		FPlatformProcess::Sleep(PollInterval);
 		WaitTime += PollInterval;
 	}
@@ -322,6 +345,11 @@ FScriptExecutionResult FScriptExecutionManager::ExecutePython(
 	FUnrealClaudeOutputDevice LogOutput;
 	GLog->AddOutputDevice(&LogOutput);
 
+	if (!FMCPInvocationScope::CanContinue())
+	{
+		GLog->RemoveOutputDevice(&LogOutput);
+		return FScriptExecutionResult::Error(TEXT("Script authority ended before Python execution"));
+	}
 	GEditor->Exec(World, *Command, ExecOutput);
 
 	GLog->RemoveOutputDevice(&LogOutput);
@@ -345,8 +373,7 @@ FScriptExecutionResult FScriptExecutionManager::ExecutePython(
 	}
 	int32 ActorsCreated = ActorCountAfter - ActorCountBefore;
 
-	UE_LOG(LogUnrealClaude, Log, TEXT("Python script output (%d chars): %s"),
-		Output.Len(), Output.Len() > 500 ? *(Output.Left(500) + TEXT("...")) : *Output);
+	UE_LOG(LogUnrealClaude, Log, TEXT("Python script returned %d characters"), Output.Len());
 	UE_LOG(LogUnrealClaude, Log, TEXT("Python script actor delta: %d before, %d after (%+d)"),
 		ActorCountBefore, ActorCountAfter, ActorsCreated);
 
@@ -450,6 +477,10 @@ FScriptExecutionResult FScriptExecutionManager::ExecuteConsole(
 		}
 
 		OutputDevice.Clear();
+		if (!FMCPInvocationScope::CanContinue())
+		{
+			return FScriptExecutionResult::Error(TEXT("Script authority ended before console execution"), AllOutput);
+		}
 		GEditor->Exec(World, *Command, OutputDevice);
 		AllOutput += FString::Printf(TEXT("> %s\n%s\n"), *Command, *OutputDevice.GetTrimmedOutput());
 		ExecutedCount++;
@@ -475,6 +506,7 @@ FString FScriptExecutionManager::WriteScriptFile(
 	EScriptType Type,
 	const FString& ScriptName)
 {
+	if (!FMCPInvocationScope::CanContinue()) return FString();
 	FString Directory;
 	FString Extension = GetScriptExtension(Type);
 
@@ -493,6 +525,7 @@ FString FScriptExecutionManager::WriteScriptFile(
 	}
 
 	FString FilePath = FPaths::Combine(Directory, ScriptName + Extension);
+	if (!FMCPInvocationScope::CanContinue()) return FString();
 
 	if (FFileHelper::SaveStringToFile(Content, *FilePath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 	{
@@ -739,3 +772,4 @@ FString FScriptExecutionManager::GetContentScriptDirectory() const
 	// Content/UnrealClaude/Scripts/
 	return FPaths::Combine(FPaths::ProjectContentDir(), TEXT("UnrealClaude"), TEXT("Scripts"));
 }
+

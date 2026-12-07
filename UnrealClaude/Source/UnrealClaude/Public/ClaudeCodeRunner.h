@@ -10,6 +10,9 @@
 #include "HAL/PlatformTime.h"
 #include "Templates/Atomic.h"
 
+class FMCPBridgeSession;
+struct FUnrealClaudeSecureBootstrap;
+
 /**
  * Async runner for Claude Code CLI commands (cross-platform implementation)
  * Executes 'claude -p' in print mode and captures output
@@ -52,9 +55,14 @@ public:
 	FString ParseStreamJsonOutput(const FString& RawOutput);
 
 private:
-	FString BuildCommandLine(const FClaudeRequestConfig& Config);
-	void ExecuteProcess();
+	bool PrepareLaunch(FString& Error);
+	bool ExecuteProcess(FString& OutResponse);
 	void CleanupHandles();
+	void RevokeBridgeSession();
+	void TerminateChild();
+	bool IsChildRunning();
+	bool WritePrivateInput(const FString& Text);
+	bool AwaitLaunchAdmission();
 
 	/** Parse a single NDJSON line and emit structured events */
 	void ParseAndEmitNdjsonLine(const FString& JsonLine);
@@ -62,8 +70,8 @@ private:
 	/** Buffer for accumulating incomplete NDJSON lines across read chunks */
 	FString NdjsonLineBuffer;
 
-	/** Cached stream-json payload last written to stdin; used for watchdog diagnostics. */
-	FString LastStdinPayload;
+	/** Length only. Prompts, capability bytes and output previews never enter diagnostics. */
+	int32 LastStdinPayloadLength = 0;
 
 	/** Accumulated text from assistant messages for the final response */
 	FString AccumulatedResponseText;
@@ -72,7 +80,7 @@ private:
 	bool CreateProcessPipes();
 
 	/** Launch the Claude process with given command */
-	bool LaunchProcess(const FString& FullCommand, const FString& WorkingDir);
+	bool LaunchProcess(const FString& WorkingDir);
 
 	/** Read output from process until completion or cancellation */
 	FString ReadProcessOutput();
@@ -147,15 +155,20 @@ private:
 
 	// FProcHandle stored as void* for atomic exchange compatibility
 	FProcHandle ProcessHandle;
+	FCriticalSection ProcessLock;
+	FCriticalSection SessionLock;
+	TSharedPtr<FMCPBridgeSession, ESPMode::ThreadSafe> BridgeSession;
+	TUniquePtr<FUnrealClaudeSecureBootstrap> Bootstrap;
+	FString BridgeCapabilityJson;
+	FString LaunchSessionId;
+	FString ExecutionError;
+	FString PendingProcessOutput;
+	double ProcessStartedAt = 0;
 
 	void* ReadPipe;
 	void* WritePipe;
 	void* StdInReadPipe;
 	void* StdInWritePipe;
-
-	// Temp file paths for prompts (to avoid command line length limits)
-	FString SystemPromptFilePath;
-	FString PromptFilePath;
 
 	/** Seconds of zero pipe activity before the watchdog fires the banner and diagnostic. */
 	static constexpr double SilenceWarningThresholdSeconds = 60.0;
@@ -166,3 +179,4 @@ private:
 	/** Evaluate silence and latch the banner/diagnostic as appropriate. Returns true if the diagnostic was logged this call. */
 	bool MaybeFireSilenceWatchdog(double NowPlatformSeconds);
 };
+

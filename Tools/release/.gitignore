@@ -1,0 +1,9 @@
+node_modules/
+vendor/constellation-sdk/packages/protocol/dist/
+vendor/constellation-sdk-build.json
+bootstrap-lock.json
+custody/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

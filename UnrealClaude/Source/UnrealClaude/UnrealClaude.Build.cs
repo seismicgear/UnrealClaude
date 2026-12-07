@@ -68,14 +68,25 @@ public class UnrealClaude : ModuleRules
 		// Clipboard support (FPlatformApplicationMisc) on all platforms
 		PrivateDependencyModuleNames.Add("ApplicationCore");
 
+		// Maintained engine CSPRNG and constant-time local capability comparison.
+		AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL");
+
 		// Windows only
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
+			// Native bootstrap ownership/ACL admission uses the existing Windows API.
+			PublicSystemLibraries.Add("Advapi32.lib");
+			PublicSystemLibraries.Add("Iphlpapi.lib");
 			// LiveCoding is only available in editor builds on Windows
 			if (Target.bBuildEditor)
 			{
 				PrivateDependencyModuleNames.Add("LiveCoding");
 			}
 		}
+		if (Target.Platform == UnrealTargetPlatform.Mac)
+		{
+			PublicSystemLibraries.Add("proc");
+		}
 	}
 }
+

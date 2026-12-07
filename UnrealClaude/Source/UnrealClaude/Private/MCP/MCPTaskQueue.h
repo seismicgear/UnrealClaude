@@ -7,8 +7,23 @@
 #include "HAL/Runnable.h"
 #include "HAL/RunnableThread.h"
 #include "Containers/Queue.h"
+#include "Containers/Ticker.h"
 
 class FMCPToolRegistry;
+
+struct FMCPQueuedDispatch
+{
+	FTSTicker::FDelegateHandle Handle;
+	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Finished;
+};
+
+struct FMCPTaskQueueLifetime
+{
+	TAtomic<int32> RunningTaskCount{0};
+	TAtomic<bool> Stopped{true};
+	FCriticalSection DispatchLock;
+	TArray<FMCPQueuedDispatch> Dispatches;
+};
 
 /**
  * Configuration for the task queue
@@ -126,7 +141,7 @@ private:
 	TQueue<FGuid, EQueueMode::Mpsc> PendingQueue;
 
 	/** Currently running task count */
-	TAtomic<int32> RunningTaskCount;
+	TSharedPtr<FMCPTaskQueueLifetime, ESPMode::ThreadSafe> Lifetime;
 
 	/** Lock for task map access */
 	mutable FCriticalSection TasksLock;
@@ -143,3 +158,4 @@ private:
 	/** Last cleanup time */
 	FDateTime LastCleanupTime;
 };
+
